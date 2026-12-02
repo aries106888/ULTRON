@@ -129,19 +129,22 @@ LIVE = "live"
 # cooldown after one attempt instead of being paid for on every call.
 _LADDERS = {
     FAST: (LIVE,
-           "gemini-2.5-flash-lite", "gemini-3.5-flash-lite",
-           "gemini-3.1-flash-lite", "gemini-flash-lite-latest",
-           "gemini-2.5-flash", "gemini-3.5-flash",
+           "gemini-3.5-flash-lite", "gemini-flash-lite-latest",
+           "gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview",
+           "gemma-4-26b-a4b-it", "gemini-3.5-flash",
+           "gemini-3.8-flash", "gemini-3.7-flash",
            "gemini-3.6-flash", "gemini-3-flash-preview"),
     SMART: (LIVE,
-            "gemini-2.5-flash", "gemini-3.5-flash",
-            "gemini-2.5-flash-lite", "gemini-3.5-flash-lite",
-            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash-lite", "gemma-4-26b-a4b-it",
+            "gemma-4-31b-it", "gemini-flash-lite-latest",
+            "gemini-3.1-flash-lite", "gemini-3.5-flash",
+            "gemini-3.8-flash", "gemini-3.7-flash",
             "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-flash-latest"),
     # Grounded search needs response.candidates[...].grounding_metadata, which a
     # Live turn does not produce. REST only, and it says so rather than silently
     # returning an answer with no sources behind it.
-    SEARCH: ("gemini-2.5-flash", "gemini-3.5-flash", "gemini-2.5-flash-lite",
+    SEARCH: ("gemini-3.5-flash-lite", "gemini-flash-lite-latest",
+             "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3.8-flash",
              "gemini-flash-latest"),
 }
 
@@ -160,13 +163,14 @@ _LADDERS = {
 # survivable — the connect loop drops the tuning and proactive-audio fields and
 # reconnects when the server rejects them.
 LIVE_MODELS = (
-    "models/gemini-2.0-flash-exp",
-    "models/gemini-2.0-flash",
+    "models/gemini-3.1-flash-live-preview",
+    "models/gemini-2.5-flash-native-audio-latest",
+    "models/gemini-3.8-live",
 )
 
 # The Live model to use for one-shot calls. main.py owns the real one; this is
 # only the fallback for when this module is imported without it (tests).
-_LIVE_FALLBACK = "models/gemini-2.0-flash-exp"
+_LIVE_FALLBACK = "models/gemini-3.1-flash-live-preview"
 
 # How many one-shot Live sessions may exist at once.
 #
@@ -234,6 +238,16 @@ def _cool(model: str, seconds: float = _COOLDOWN_SECONDS) -> None:
 
 def is_quota_error(err: str) -> bool:
     return "429" in err or "RESOURCE_EXHAUSTED" in err
+
+
+def _quota_cooldown_for_error(err: str) -> float:
+    import re
+    low = (err or "").lower()
+    m = re.search(r"retryDelay[\"'\s:]+(\d+)s", err or "")
+    rd = float(m.group(1)) if m else 0.0
+    if "perday" in low or "free_tier_requests" in low or rd > 300:
+        return min(max(rd, 3600.0), 6 * 3600.0)
+    return max(rd, float(_COOLDOWN_SECONDS))
 
 
 def is_unavailable_error(err: str) -> bool:
@@ -516,9 +530,10 @@ def call(contents, tier: str = FAST, config=None,
         except Exception as e:
             msg = str(e)
             if is_quota_error(msg):
-                _cool(model)
+                cd = _quota_cooldown_for_error(msg)
+                _cool(model, cd)
                 print(f"[Gemini] {model}: out of quota — skipping it for "
-                      f"{_COOLDOWN_SECONDS // 60} minutes")
+                      f"{int(cd // 60)} minutes")
             elif is_gone_error(msg):
                 _cool(model, _GONE_SECONDS)
                 print(f"[Gemini] {model}: unavailable to this key — set aside")

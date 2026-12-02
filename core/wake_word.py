@@ -179,27 +179,38 @@ class WakeWordDetector:
 
     def _loop(self) -> None:
         import numpy as np
+        buffer = np.zeros(0, dtype=np.int16)
+        FRAME_SIZE = 1280
         while self._running:
             try:
-                frame = self._queue.get()
-                if frame is None or not self._running:
+                chunk = self._queue.get()
+                if chunk is None or not self._running:
                     break
-                scores = self._model.predict(np.asarray(frame, dtype=np.int16))
-                score = 0.0
-                if isinstance(scores, dict):
-                    # match the jarvis model regardless of exact key suffix
-                    for k, v in scores.items():
-                        if "jarvis" in k.lower():
-                            score = max(score, float(v))
-                    if score == 0.0 and scores:
-                        score = max(float(v) for v in scores.values())
-                if score >= self._threshold:
-                    # drain any backlog so we don't double-fire on the same utterance
-                    self._drain()
-                    try:
-                        self._on_detect()
-                    except Exception as e:
-                        self._logger(f"Wake word: on_detect error — {e}")
+                arr = np.asarray(chunk, dtype=np.int16)
+                if arr.size == 0:
+                    continue
+                buffer = np.concatenate([buffer, arr]) if buffer.size > 0 else arr
+                while buffer.size >= FRAME_SIZE and self._running:
+                    frame = buffer[:FRAME_SIZE]
+                    buffer = buffer[FRAME_SIZE:]
+                    scores = self._model.predict(frame)
+                    score = 0.0
+                    if isinstance(scores, dict):
+                        # match the jarvis model regardless of exact key suffix
+                        for k, v in scores.items():
+                            if "jarvis" in k.lower():
+                                score = max(score, float(v))
+                        if score == 0.0 and scores:
+                            score = max(float(v) for v in scores.values())
+                    if score >= self._threshold:
+                        buffer = np.zeros(0, dtype=np.int16)
+                        # drain any backlog so we don't double-fire on the same utterance
+                        self._drain()
+                        try:
+                            self._on_detect()
+                        except Exception as e:
+                            self._logger(f"Wake word: on_detect error — {e}")
+                        break
             except Exception as e:
                 self._logger(f"Wake word: inference error — {e}")
 

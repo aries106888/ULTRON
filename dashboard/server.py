@@ -1161,25 +1161,75 @@ class DashboardServer:
 
         return app
 
+    # ── Port management and process resolution ──────────────────────────────
+    @staticmethod
+    def _is_port_in_use(port: int, host: str = "127.0.0.1") -> bool:
+        """Check if a port can be bound."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind((host, port))
+                return False
+            except OSError:
+                return True
+
+    @classmethod
+    def _free_or_find_port(cls, initial_port: int, host: str = "127.0.0.1") -> int:
+        """Check if initial_port is occupied. If held by an Ultron python.exe, terminate it.
+        If held by another program, find the next free port."""
+        if not cls._is_port_in_use(initial_port, host):
+            return initial_port
+
+        import os, psutil
+        curr_pid = os.getpid()
+        killed_ultron = False
+
+        for conn in psutil.net_connections(kind="inet"):
+            if conn.laddr and conn.laddr.port == initial_port:
+                pid = conn.pid
+                if pid and pid != curr_pid:
+                    try:
+                        proc = psutil.Process(pid)
+                        cmdline = " ".join(proc.cmdline()).lower()
+                        if "python" in proc.name().lower() and ("main.py" in cmdline or "ultron" in cmdline):
+                            print(f"[Dashboard] Stale Ultron instance (PID {pid}) holding port {initial_port} — terminating...")
+                            proc.terminate()
+                            proc.wait(timeout=3)
+                            killed_ultron = True
+                    except Exception as pe:
+                        print(f"[Dashboard] Could not check/terminate process {pid}: {pe}")
+
+        if killed_ultron:
+            time.sleep(0.5)
+            if not cls._is_port_in_use(initial_port, host):
+                return initial_port
+
+        # Held by another program or still busy — search next free port
+        cand = initial_port + 1
+        while cand < initial_port + 100:
+            if not cls._is_port_in_use(cand, host):
+                print(f"[Dashboard] Port {initial_port} in use by another program — using port {cand}")
+                return cand
+            cand += 1
+        return initial_port
+
     # ── serve ─────────────────────────────────────────────────────────────
 
-    async def _serve_alias(self) -> None:
-        """Second HTTPS server on PORT+1 sharing the same app and in-memory state.
-        Chrome HTTPS-upgrades any bare IP:PORT the user types, so this port also needs TLS.
-        User types IP:8001 → Chrome tries https → self-signed cert warning → accept once → done."""
+    async def _serve_alias(self, port: int) -> None:
+        """Second HTTPS server sharing the same app and in-memory state."""
         certs = BASE_DIR / "config" / "certs"
         ssl_key  = certs / "ultron.key" if (certs / "ultron.key").exists() else certs / "jarvis.key"
         ssl_cert = certs / "ultron.crt" if (certs / "ultron.crt").exists() else certs / "jarvis.crt"
-        asyncio.get_event_loop().run_in_executor(None, _ensure_network_access, PORT + 1)
+        asyncio.get_event_loop().run_in_executor(None, _ensure_network_access, port)
         cfg = uvicorn.Config(
-            self.app, host="0.0.0.0", port=PORT + 1, log_level="warning",
+            self.app, host="127.0.0.1", port=port, log_level="warning",
             ssl_keyfile=str(ssl_key), ssl_certfile=str(ssl_cert),
         )
-        print(f"[Dashboard] Manual entry:  {self._ip}:{PORT + 1}  (type in browser, accept cert once)")
+        print(f"[Dashboard] Manual entry:  {self._ip}:{port}  (type in browser, accept cert once)")
         try:
             await uvicorn.Server(cfg).serve()
         except BaseException as e:
-            print(f"[Dashboard] Alias server on port {PORT + 1} unavailable: {e}")
+            print(f"[Dashboard] Alias server on port {port} unavailable: {e}")
 
     async def serve(self) -> None:
         if not _DEPS_OK:
@@ -1187,9 +1237,12 @@ class DashboardServer:
             print("[Dashboard] Run:  pip install fastapi 'uvicorn[standard]' cryptography")
             return
 
+        # Resolve port availability and kill stale Ultron processes if needed
+        main_port = self._free_or_find_port(PORT)
+
         # Firewall setup runs in a thread — uvicorn starts immediately,
         # no waiting for UAC dialogs or subprocess timeouts.
-        asyncio.get_event_loop().run_in_executor(None, _ensure_network_access, PORT)
+        asyncio.get_event_loop().run_in_executor(None, _ensure_network_access, main_port)
 
         # Generate the TLS pair on first run so no private key ships in the repo.
         _ensure_certs()
@@ -1200,17 +1253,18 @@ class DashboardServer:
         ssl_cert = certs / "ultron.crt" if (certs / "ultron.crt").exists() else certs / "jarvis.crt"
 
         if use_ssl:
-            asyncio.create_task(self._serve_alias())
+            alias_port = self._free_or_find_port(main_port + 1)
+            asyncio.create_task(self._serve_alias(alias_port))
 
         cfg = uvicorn.Config(
-            self.app, host="0.0.0.0", port=PORT, log_level="warning",
+            self.app, host="127.0.0.1", port=main_port, log_level="warning",
             **({"ssl_keyfile": str(ssl_key), "ssl_certfile": str(ssl_cert)} if use_ssl else {}),
         )
 
         proto = "https" if use_ssl else "http"
-        print(f"[Dashboard] {proto}://{self._ip}:{PORT}")
+        print(f"[Dashboard] {proto}://{self._ip}:{main_port}")
         print("[Dashboard] Press 'Remote Control' in Ultron UI to get the QR code.")
         try:
             await uvicorn.Server(cfg).serve()
         except BaseException as e:
-            print(f"[Dashboard] Server on port {PORT} unavailable: {e}")
+            print(f"[Dashboard] Server on port {main_port} unavailable: {e}")

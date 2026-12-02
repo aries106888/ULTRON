@@ -154,20 +154,15 @@ def apply_ultron_voice_warp(
 
 
 def _play_audio_bytes(audio_bytes: bytes, on_level: Optional[Callable[[float], None]] = None) -> None:
-    """Decode MP3/WAV/OGG bytes and play via sounddevice (uses miniaudio)."""
-    import miniaudio
-    decoded = miniaudio.decode(
-        audio_bytes,
-        output_format=miniaudio.SampleFormat.FLOAT32,
-        nchannels=1,
-    )
-    samples = np.array(decoded.samples, dtype=np.float32)
+    """Decode MP3/WAV/OGG bytes and play via sounddevice (uses miniaudio with Windows ACM fallback)."""
+    from core.mp3_decode import decode_bytes
+    samples, sample_rate = decode_bytes(audio_bytes)
 
     # Apply cinematic Ultron movie voice warp if active
     try:
         from memory.config_manager import get_ultron_voice_warp
         if get_ultron_voice_warp():
-            samples = apply_ultron_voice_warp(samples, decoded.sample_rate)
+            samples = apply_ultron_voice_warp(samples, sample_rate)
     except Exception:
         pass
 
@@ -176,7 +171,7 @@ def _play_audio_bytes(audio_bytes: bytes, on_level: Optional[Callable[[float], N
     # and Bluetooth headsets take ~150-250ms to un-mute and wake from standby.
     # Prepending 260ms of silence guarantees the hardware is fully awake before
     # the first syllable (e.g., "Hello") plays, preventing skipped first words.
-    sr = decoded.sample_rate
+    sr = sample_rate
     preroll = np.zeros(int(0.26 * sr), dtype=np.float32)
     postroll = np.zeros(int(0.16 * sr), dtype=np.float32)
     samples = np.concatenate([preroll, samples, postroll])
@@ -192,11 +187,11 @@ def _play_audio_bytes(audio_bytes: bytes, on_level: Optional[Callable[[float], N
 
     if on_level is None:
         try:
-            sd.play(samples, decoded.sample_rate, device=device)
+            sd.play(samples, sample_rate, device=device)
             sd.wait()
             return
         except Exception:
-            sd.play(samples, decoded.sample_rate)
+            sd.play(samples, sample_rate)
             sd.wait()
             return
 
@@ -229,7 +224,7 @@ def _play_audio_bytes(audio_bytes: bytes, on_level: Optional[Callable[[float], N
 
     try:
         with sd.OutputStream(
-            samplerate=decoded.sample_rate,
+            samplerate=sample_rate,
             channels=1,
             dtype="float32",
             blocksize=1024,
@@ -239,10 +234,10 @@ def _play_audio_bytes(audio_bytes: bytes, on_level: Optional[Callable[[float], N
             done_event.wait()
     except Exception:
         try:
-            sd.play(samples, decoded.sample_rate, device=device)
+            sd.play(samples, sample_rate, device=device)
             sd.wait()
         except Exception:
-            sd.play(samples, decoded.sample_rate)
+            sd.play(samples, sample_rate)
             sd.wait()
     finally:
         try:
@@ -368,24 +363,19 @@ class Pyttsx3TTSEngine:
                 pass
 
             if temp_wav.exists() and temp_wav.stat().st_size > 44:
-                import miniaudio
-                decoded = miniaudio.decode_file(
-                    str(temp_wav),
-                    output_format=miniaudio.SampleFormat.FLOAT32,
-                    nchannels=1,
-                )
-                samples = np.array(decoded.samples, dtype=np.float32)
+                from core.mp3_decode import decode_file
+                samples, sample_rate = decode_file(str(temp_wav))
 
                 # Apply MCU Ultron robotic voice warp
                 try:
                     from memory.config_manager import get_ultron_voice_warp, get_voice_warp_intensity
                     if get_ultron_voice_warp():
                         intensity = get_voice_warp_intensity()
-                        samples = apply_ultron_voice_warp(samples, decoded.sample_rate, intensity=intensity)
+                        samples = apply_ultron_voice_warp(samples, sample_rate, intensity=intensity)
                 except Exception:
                     pass
 
-                _play_np(samples, decoded.sample_rate)
+                _play_np(samples, sample_rate)
                 rendered = True
         except Exception:
             rendered = False

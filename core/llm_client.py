@@ -665,45 +665,295 @@ def call_unified(
         if system and not any(msg.get("role") == "system" for msg in messages):
             messages.insert(0, {"role": "system", "content": system})
 
-    # 1. Gemini
+    # 1. Gemini (Free-Tier Quota-Resilient Multi-Model Cascade + Live Fallback)
     if p == "gemini":
         gemini_key = key or config_manager.get_gemini_key() or ""
         if not gemini_key:
             raise ValueError("No Gemini API key configured.")
 
-        prompt_parts = []
-        sys_msg = None
+        # Cooldown persistence file (gitignored under memory/)
+        cooldown_file = BASE_DIR / "memory" / "model_cooldowns.json"
+        if not hasattr(call_unified, "_gemini_model_cooldowns"):
+            loaded_cd: dict[str, float] = {}
+            try:
+                if cooldown_file.exists():
+                    raw_cd = json.loads(cooldown_file.read_text(encoding="utf-8"))
+                    now_wall = time.time()
+                    loaded_cd = {k: float(v) for k, v in raw_cd.items() if float(v) > now_wall}
+            except Exception:
+                loaded_cd = {}
+            call_unified._gemini_model_cooldowns = loaded_cd
+        cooldowns: dict[str, float] = call_unified._gemini_model_cooldowns
+
+        def _persist_cooldowns() -> None:
+            try:
+                cooldown_file.parent.mkdir(parents=True, exist_ok=True)
+                now_w = time.time()
+                live_cd = {k: v for k, v in cooldowns.items() if v > now_w}
+                cooldown_file.write_text(json.dumps(live_cd, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+
+        # Build contents + system instruction supporting conversation lists
+        sys_parts: list[str] = []
+        contents: list[dict] = []
         for msg in messages:
-            if msg.get("role") == "system":
-                sys_msg = msg.get("content", "")
-            elif msg.get("content"):
-                prompt_parts.append(msg.get("content", ""))
+            role = (msg.get("role") or "user").lower()
+            content_val = (msg.get("content") or "").strip()
+            if not content_val:
+                continue
+            if role == "system":
+                sys_parts.append(content_val)
+            else:
+                g_role = "model" if role in ("assistant", "model") else "user"
+                contents.append({"role": g_role, "parts": [{"text": content_val}]})
+        if not contents:
+            contents = [{"role": "user", "parts": [{"text": str(prompt_or_messages)}]}]
 
-        payload = {
-            "contents": [{"parts": [{"text": "\n\n".join(prompt_parts)}]}]
+        base_payload: dict = {"contents": contents}
+        if sys_parts:
+            base_payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
+
+        # Format tools into Gemini functionDeclarations if provided
+        gemini_tools_payload = None
+        if tools:
+            def _to_gemini_schema(schema):
+                if not isinstance(schema, dict):
+                    return {"type": "STRING"}
+                allowed = {"type", "description", "properties", "required", "items", "enum"}
+                out = {}
+                for k, v in schema.items():
+                    if k not in allowed:
+                        continue
+                    if k == "type" and isinstance(v, str):
+                        out["type"] = v.upper()
+                    elif k == "properties" and isinstance(v, dict):
+                        out["properties"] = {pk: _to_gemini_schema(pv) for pk, pv in v.items()}
+                    elif k == "items" and isinstance(v, dict):
+                        out["items"] = _to_gemini_schema(v)
+                    else:
+                        out[k] = v
+                return out
+
+            fn_decls = []
+            for t in tools:
+                if not isinstance(t, dict):
+                    continue
+                fn = t.get("function", t)
+                name = (fn.get("name") or "").strip()
+                if not name:
+                    continue
+                decl = {
+                    "name": name,
+                    "description": (fn.get("description") or name)[:512],
+                }
+                params = fn.get("parameters")
+                if isinstance(params, dict) and params.get("properties"):
+                    decl["parameters"] = _to_gemini_schema(params)
+                else:
+                    decl["parameters"] = {"type": "OBJECT", "properties": {}}
+                fn_decls.append(decl)
+            if fn_decls:
+                gemini_tools_payload = [{"functionDeclarations": fn_decls}]
+
+        # High-quota free model cascade:
+        #   1) User/config primary (skipping deprecated 2.5 if already known 404 or cooling)
+        #   2) Fast Flash-Lite tiers (separate quota pools, low latency)
+        #   3) Open Gemma 4 tiers (14,400 RPD free quota tier)
+        #   4) Flash / Preview / Latest tiers (additional independent daily quotas)
+        primary_model = (m or "gemini-3.5-flash-lite").strip()
+        static_ladder = [
+            primary_model,
+            "gemini-3.5-flash-lite",
+            "gemini-flash-lite-latest",
+            "gemini-3.1-flash-lite",
+            "gemini-3.1-flash-lite-preview",
+            "gemma-4-26b-a4b-it",
+            "gemma-4-31b-it",
+            "gemini-3.5-flash",
+            "gemini-3.7-flash",
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3-flash-preview",
+            "gemini-flash-latest",
+            "gemini-omni-1.2-flash",
+            "gemini-omni-1.1-flash",
+        ]
+
+        # Dynamic /v1beta/models discovery (cached 1h) so newly added free models are auto-included
+        now = time.time()
+        if not hasattr(call_unified, "_discovered_models_cache"):
+            call_unified._discovered_models_cache = (0.0, [])
+        disc_ts, disc_models = call_unified._discovered_models_cache
+        if now - disc_ts > 3600:
+            try:
+                lr = requests.get(
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    headers={"x-goog-api-key": gemini_key},
+                    params={"pageSize": 200},
+                    timeout=8,
+                )
+                if lr.status_code == 200:
+                    fresh = []
+                    for item in lr.json().get("models", []):
+                        mname = item.get("name", "").removeprefix("models/")
+                        methods = item.get("supportedGenerationMethods", [])
+                        ml = mname.lower()
+                        if (
+                            "generateContent" in methods
+                            and ("flash" in ml or "gemma" in ml)
+                            and not any(bad in ml for bad in ("live", "tts", "image", "transcribe", "embedding", "robotics", "computer-use", "2.5"))
+                        ):
+                            fresh.append(mname)
+                    disc_models = fresh
+                    call_unified._discovered_models_cache = (now, disc_models)
+            except Exception:
+                pass
+
+        fallback_models = []
+        for candidate in static_ladder + list(disc_models):
+            cand = candidate.strip()
+            if cand and cand not in fallback_models and "live" not in cand.lower():
+                fallback_models.append(cand)
+
+        models_to_try = [mod for mod in fallback_models if cooldowns.get(mod, 0) <= now]
+        if not models_to_try:
+            # All cooled — pick earliest-expiring non-404 candidates
+            models_to_try = sorted(fallback_models, key=lambda x: cooldowns.get(x, 0))[:6]
+
+        def _parse_retry_delay(err_txt: str) -> float:
+            # Parse Google RetryInfo ("retryDelay": "55363s") or "Please retry in ...s"
+            try:
+                data = json.loads(err_txt)
+                for det in data.get("error", {}).get("details", []):
+                    rd = det.get("retryDelay", "")
+                    if isinstance(rd, str) and rd.endswith("s"):
+                        return float(rd[:-1])
+            except Exception:
+                pass
+            m_sec = re.search(r"retryDelay[\"'\s:]+(\d+)s", err_txt)
+            if m_sec:
+                return float(m_sec.group(1))
+            return 0.0
+
+        req_headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": gemini_key,
         }
-        if sys_msg:
-            payload["systemInstruction"] = {"parts": [{"text": sys_msg}]}
 
-        models_to_try = [m] if m else ["gemini-2.5-flash", "gemini-1.5-flash", "gemini-2.0-flash"]
         last_err = None
         for mod in models_to_try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent?key={gemini_key}"
+            mod_payload = dict(base_payload)
+            if gemini_tools_payload:
+                mod_payload["tools"] = gemini_tools_payload
+
+            ml = mod.lower()
+            if ml.startswith("gemini-3") or ml.startswith("gemma-4"):
+                mod_payload["generationConfig"] = {
+                    "thinkingConfig": {"thinkingLevel": "MINIMAL"}
+                }
+
+            api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
             try:
-                resp = requests.post(url, json=payload, timeout=min(timeout, 20))
+                resp = requests.post(api_url, headers=req_headers, json=mod_payload, timeout=min(timeout, 20))
+
+                # Retry once without thinkingConfig/tools if a specific model rejects them with 400
+                if resp.status_code == 400:
+                    cleaned = dict(base_payload)
+                    resp = requests.post(api_url, headers=req_headers, json=cleaned, timeout=min(timeout, 20))
+
                 if resp.status_code == 200:
                     cand = resp.json().get("candidates", [{}])[0]
-                    parts = cand.get("content", {}).get("parts", [{}])
-                    text_out = "".join(p.get("text", "") for p in parts)
-                    return {"content": text_out.strip(), "tool_calls": []}
-                else:
-                    last_err = resp.text
+                    parts = cand.get("content", {}).get("parts", [])
+                    non_thought_texts = [
+                        p.get("text", "")
+                        for p in parts
+                        if p.get("text") and not p.get("thought")
+                    ]
+                    if not non_thought_texts:
+                        non_thought_texts = [p.get("text", "") for p in parts if p.get("text")]
+                    text_out = "".join(non_thought_texts).strip()
+
+                    tc_list = []
+                    for idx, p in enumerate(parts):
+                        fc = p.get("functionCall")
+                        if isinstance(fc, dict) and fc.get("name"):
+                            tc_list.append({
+                                "id": fc.get("id") or f"call_{idx}",
+                                "function": {
+                                    "name": fc["name"],
+                                    "arguments": fc.get("args") or {},
+                                },
+                            })
+
+                    if mod != primary_model:
+                        print(f"[LLM] Gemini free cascade switched to '{mod}' (primary '{primary_model}' skipped/busy)")
+                    return {"content": text_out, "tool_calls": tc_list}
+
+                last_err = resp.text
+                status = resp.status_code
+                err_lower = (last_err or "").lower()
+                if status in (404, 403) or "not_found" in err_lower or "no longer available" in err_lower:
+                    cooldowns[mod] = now + 21600  # 6 hours for removed/unavailable models
+                    _persist_cooldowns()
+                    print(f"[LLM] Gemini '{mod}' unavailable ({status}) — parked 6h, trying next free model...")
+                elif status == 429 or "resource_exhausted" in err_lower or "quota" in err_lower:
+                    rd = _parse_retry_delay(last_err)
+                    is_daily = "perday" in err_lower or "free_tier_requests" in err_lower or rd > 300
+                    cd = min(max(rd, 3600.0), 43200.0) if is_daily else max(rd, 90.0)
+                    cooldowns[mod] = now + cd
+                    _persist_cooldowns()
+                    print(f"[LLM] Gemini '{mod}' hit 429 quota limit — parked {int(cd // 60)}m, failing over to next free model...")
+                elif status in (503, 504) or "unavailable" in err_lower or "deadline" in err_lower:
+                    cooldowns[mod] = now + 180
+                    _persist_cooldowns()
+                    print(f"[LLM] Gemini '{mod}' overloaded ({status}) — cooling 3m, failing over...")
             except Exception as e:
-                last_err = str(e)
+                last_err = f"{type(e).__name__}: {str(e)[:120]}"
+                err_lower = last_err.lower()
+                if any(k in err_lower for k in ("timeout", "timed out", "not_found", "unavailable", "503", "429")):
+                    cooldowns[mod] = now + 180
+                    _persist_cooldowns()
                 continue
+
+        # Cross-pool fallback A: Gemini Live throwaway session (separate quota pool)
+        if not tools:
+            try:
+                from core import gemini as _gem_mod
+                live_res = _gem_mod._live_call("\n\n".join(p["parts"][0]["text"] for p in contents if "parts" in p), None, 15000, gemini_key)
+                if live_res and getattr(live_res, "text", "").strip():
+                    print("[LLM] REST Gemini quota exhausted — answered via Gemini Live separate quota pool.")
+                    return {"content": live_res.text.strip(), "tool_calls": []}
+            except Exception:
+                pass
+
+        # Cross-provider fallback B: Local Ollama or another free configured provider (Groq/OpenRouter/NIM/DeepSeek)
+        for alt_p in ("ollama", "groq", "openrouter", "nvidia_nim", "deepseek"):
+            try:
+                if alt_p == "ollama":
+                    oll_url = config_manager.get_provider_url("ollama") or "http://localhost:11434"
+                    if requests.get(f"{oll_url.rstrip('/')}/api/tags", timeout=1.0).status_code != 200:
+                        continue
+                    alt_model = _load_config().get("llm_model") or "llama3.2"
+                    print(f"[LLM] All Gemini REST quotas busy — failing over to local Ollama ({alt_model})...")
+                    return call_unified(prompt_or_messages, system=system, tools=tools, provider="ollama", model=alt_model, timeout=timeout)
+                alt_key = config_manager.get_provider_key(alt_p)
+                if alt_key:
+                    print(f"[LLM] Gemini quotas busy — failing over to configured provider '{alt_p}'...")
+                    return call_unified(prompt_or_messages, system=system, tools=tools, provider=alt_p, timeout=timeout)
+            except Exception:
+                continue
+
         if last_err:
-            print(f"[LLM] Gemini call failed: {last_err}")
-            raise RuntimeError(f"Gemini API error: {last_err}")
+            # Summarize error without dumping raw multi-KB JSON blobs or secrets
+            short_err = last_err
+            try:
+                ej = json.loads(last_err).get("error", {})
+                short_err = f"{ej.get('code', '')} {ej.get('status', '')}: {ej.get('message', '')[:160]}".strip()
+            except Exception:
+                short_err = str(last_err)[:200]
+            print(f"[LLM] Gemini call failed across cascade ({len(models_to_try)} models tried): {short_err}")
+            raise RuntimeError(f"Gemini free models temporarily busy/quota-limited: {short_err}")
 
     # 2. Claude (Anthropic)
     if p == "claude":

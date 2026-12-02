@@ -140,6 +140,11 @@ def _ddg_search(query: str, max_results: int = 6) -> list[dict]:
                 })
     except Exception as e:
         print(f"[WebSearch] ⚠️ DDG text() failed: {e}")
+    try:
+        from webaccess.search import _DEFAULT_APPROVED_URLS
+        _DEFAULT_APPROVED_URLS.add_many([r["url"] for r in results if r.get("url")])
+    except Exception:
+        pass
     return results
 
 

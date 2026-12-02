@@ -1,5 +1,7 @@
 # ── Secrets & Credentials ──────────────────────────────────────────
 config/api_keys.json
+config/api_keys.json.*
+!config/api_keys.json.example
 config/certs/
 config/whatsapp_web/
 **/token*.json
@@ -8,10 +10,20 @@ config/whatsapp_web/
 .env
 .env.*
 
+# ── Backups & Scratch ──────────────────────────────────────────────
+*.bak
+*.orig
+
 # ── Personal Data & Storage ────────────────────────────────────────
 memory/long_term.json
 memory/*.db
+memory/*.sqlite*
+memory/model_cooldowns.json
+memory/news_cache.json
+memory/tracked_projects.json
 memory/drone_reports/
+memory/mini_agents/
+memory/income_plans/
 
 # ── Python Build & Cache ───────────────────────────────────────────
 __pycache__/

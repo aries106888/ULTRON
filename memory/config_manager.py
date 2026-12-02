@@ -58,7 +58,7 @@ def get_ai_model() -> str:
         return str(cfg["ai_model"]).strip()
     # Provider-specific fallbacks
     defaults = {
-        "gemini": "gemini-2.5-flash",
+        "gemini": "gemini-3.5-flash-lite",
         "ollama": "llama3.2",
         "gpt": "gpt-4o",
         "nvidia_nim": "meta/llama-3.3-70b-instruct",
@@ -68,7 +68,7 @@ def get_ai_model() -> str:
         "groq": "llama-3.3-70b-versatile",
         "openrouter": "meta-llama/llama-3.3-70b-instruct",
     }
-    return defaults.get(provider, "gemini-2.5-flash")
+    return defaults.get(provider, "gemini-3.5-flash-lite")
 
 def get_provider_key(provider: str = "") -> str:
     """Retrieve the API key for the specified provider (or the active provider if empty)."""

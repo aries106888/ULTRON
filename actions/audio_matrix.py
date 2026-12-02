@@ -171,9 +171,9 @@ def play_sound_async(sound_name: str) -> bool:
     if custom_wav.exists():
         def _play_wav():
             try:
-                import miniaudio
-                decoded = miniaudio.decode(custom_wav.read_bytes(), output_format=miniaudio.SampleFormat.FLOAT32, nchannels=1)
-                sd.play(np.array(decoded.samples, dtype=np.float32), decoded.sample_rate)
+                from core.mp3_decode import decode_bytes
+                samples, sr = decode_bytes(custom_wav.read_bytes())
+                sd.play(samples, sr)
                 sd.wait()
             except Exception:
                 pass
