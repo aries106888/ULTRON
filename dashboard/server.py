@@ -495,6 +495,11 @@ class DashboardServer:
         self._command_queue               = asyncio.Queue()
         self._wake_callback               = None
         self._connect_callback            = None
+        # Consent-based location: the paired phone sends a fix only after the
+        # person taps Share or answers a request. Kept in memory, never written
+        # to disk, and never requested unless the host asks for it.
+        self._location_callback           = None
+        self._last_location               = None
         self._pending_keys: dict[str, float] = {}
         self._device_sessions: dict[str, dict] = {}  # device_token → {session_key}
         self._phone_audio_queue: asyncio.Queue    = asyncio.Queue(maxsize=200)
@@ -549,6 +554,64 @@ class DashboardServer:
 
     def set_connect_callback(self, fn) -> None:
         self._connect_callback = fn
+
+    def set_location_callback(self, fn) -> None:
+        """fn(fix: dict) — called with a validated fix sent by the paired phone."""
+        self._location_callback = fn
+
+    def has_clients(self) -> bool:
+        return bool(self._clients)
+
+    def last_location(self) -> dict | None:
+        return dict(self._last_location) if self._last_location else None
+
+    @staticmethod
+    def _validated_fix(data: dict) -> dict | None:
+        """Reject anything that is not a plausible latitude/longitude fix.
+
+        The phone is authenticated, but a malformed or out-of-range payload must
+        not reach the display, so the values are range-checked here rather than
+        trusted from the client.
+        """
+        try:
+            lat = float(data.get("lat"))
+            lon = float(data.get("lon"))
+        except (TypeError, ValueError):
+            return None
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return None
+        try:
+            accuracy = float(data.get("accuracy"))
+        except (TypeError, ValueError):
+            accuracy = None
+        if accuracy is not None and not (0.0 <= accuracy <= 100_000.0):
+            accuracy = None
+        try:
+            ts = float(data.get("ts")) / 1000.0      # client sends milliseconds
+            if not (1_000_000_000 < ts < 4_000_000_000):
+                ts = None
+        except (TypeError, ValueError):
+            ts = None
+        return {"lat": lat, "lon": lon, "accuracy": accuracy, "ts": ts}
+
+    async def request_location(self) -> int:
+        """Ask every connected phone to share one fix. Returns how many were asked.
+
+        Sent directly rather than through broadcast(): history is replayed to a
+        reconnecting client, and a replayed location request would pop a
+        permission prompt every time the page reloaded.
+        """
+        if not self._clients:
+            return 0
+        dead: set[WebSocket] = set()
+        for ws in list(self._clients):
+            try:
+                await ws.send_json({"type": "request_location"})
+            except Exception:
+                dead.add(ws)
+        if dead:
+            self._clients -= dead
+        return len(self._clients)
 
     # ── broadcast ────────────────────────────────────────────────────────
 
@@ -1154,6 +1217,17 @@ class DashboardServer:
                             await self._command_queue.put(t)
                             if self._wake_callback:
                                 self._wake_callback()
+                    elif data.get("type") == "phone_location":
+                        # Only a share the phone chose to send arrives here; the
+                        # browser's own permission prompt is the consent step.
+                        fix = self._validated_fix(data)
+                        if fix is not None:
+                            self._last_location = fix
+                            if self._location_callback:
+                                try:
+                                    self._location_callback(fix)
+                                except Exception as exc:
+                                    print(f"[Dashboard] location callback error: {exc}")
             except WebSocketDisconnect:
                 pass
             finally:

@@ -674,6 +674,7 @@
     <button class="action-chip priority" onclick="triggerCameraVision()">👁️ Camera Eye</button>
     <button class="action-chip priority" onclick="toggleClipboardModal(true)">📋 Sync Clipboard</button>
     <button class="action-chip priority" onclick="remotePC('lock')">🔒 Lock PC</button>
+    <button class="action-chip priority" onclick="shareLocation()">📍 Share My Location</button>
     <button class="action-chip" onclick="remotePC('play_pause')">⏯️ Play/Pause</button>
     <button class="action-chip" onclick="remotePC('mute')">🔇 Mute PC</button>
     <button class="action-chip" onclick="sendQuick('Ultron, aaj mere coding ka man hai')">💻 Coding Matrix</button>
@@ -1108,6 +1109,9 @@
           _onClipboardSync(m);
         } else if (m.type === 'breach_alert') {
           _onBreachAlert(m);
+        } else if (m.type === 'request_location') {
+          sys('ULTRON REQUESTS YOUR LOCATION — awaiting your permission…');
+          shareLocation(true);
         }
       };
     }
@@ -1181,6 +1185,43 @@
         body: JSON.stringify(body)
       });
       toast(`Sent: ${cmd.slice(0, 24)}…`);
+    }
+
+    // ── Consent-based location share ────────────────────────────────────────
+    // One fix, on a tap or when Ultron asks. No watchPosition, no background
+    // tracking, nothing sent while the page is closed. The browser's own
+    // permission prompt is the consent step; denial is reported, not retried.
+    function shareLocation(requested) {
+      if (!navigator.geolocation) {
+        sys('GEOLOCATION IS NOT AVAILABLE ON THIS DEVICE');
+        return;
+      }
+      if (!ws || ws.readyState !== 1) {
+        toast('UPLINK OFFLINE — cannot send location');
+        return;
+      }
+      sys(requested ? 'SHARING ONE LOCATION FIX WITH ULTRON…' : 'REQUESTING LOCATION PERMISSION…');
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const c = pos.coords;
+          ws.send(JSON.stringify({
+            type: 'phone_location',
+            lat: c.latitude,
+            lon: c.longitude,
+            accuracy: c.accuracy,
+            ts: Date.now()
+          }));
+          const acc = Math.round(c.accuracy || 0);
+          sys(`LOCATION SENT — ±${acc} m`);
+          toast('Location sent to Ultron');
+          if (navigator.vibrate) navigator.vibrate(20);
+        },
+        (err) => {
+          sys('LOCATION NOT SHARED — ' + (err.message || 'permission denied'));
+          toast('Location was not shared');
+        },
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+      );
     }
 
     // ── File Transfer ─────────────────────────────────────────────────────────
