@@ -258,7 +258,7 @@ def _play_youtube(player, source: str, token: int) -> None:
         opened = " and it has been opened in the browser instead"
     except Exception:
         pass
-    _say(player, "Tell the user, in one short sentence in their own language: "
+    _say(player, "Tell the user, in one short sentence in English: "
                  f"'{source}' could not be played on the display "
                  f"({err}){opened}.")
 

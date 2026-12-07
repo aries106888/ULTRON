@@ -28,7 +28,7 @@ os.environ.setdefault("QT_LOGGING_RULES", "qt.multimedia.*=false")
 
 from PyQt6.QtCore import (
     QEasingCurve, QLineF, QMimeData, QObject, QParallelAnimationGroup, QPointF,
-    QPoint, QPropertyAnimation, QRect, QRectF, QSize, QSizeF, Qt, QTimer,
+    QPoint, QPropertyAnimation, QRect, QRectF, QSize, QSizeF, Qt, QThread, QTimer,
     QUrl, pyqtSignal,
 )
 from PyQt6.QtGui import (
@@ -50,8 +50,9 @@ except Exception as _e:            # noqa: BLE001 - reported, never fatal
     print(f"[Video] playback unavailable ({_e}) — the HUD will not show video.")
 
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSplitter,
+    QAbstractItemView, QApplication, QComboBox, QFileDialog, QFrame, QGridLayout,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
+    QScrollArea, QSizePolicy, QSplitter, QTableWidget, QTableWidgetItem,
     QGraphicsScene, QGraphicsView,
     QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QProgressBar,
 )
@@ -3051,6 +3052,226 @@ class MemoryOverlay(_HudOverlay):
         QTimer.singleShot(0, self._rebuild)
 
 
+class TasksOverlay(_HudOverlay):
+    """The Boss's task registry, read straight from the ultron_core database.
+
+    The panel is a view, not a second copy: the voice assistant, the agent and
+    this table all read the same SQLite file, so a task spoken a second ago is
+    on screen at the next five-second refresh. Overdue rows are red and rows due
+    today amber, which is the only colour rule that matters at a glance.
+    """
+
+    _OW = 780
+    _OH = 470
+
+    _COLS = ("ID", "TASK", "PROJECT", "PRI", "DUE", "STATUS")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(f"""
+            TasksOverlay {{
+                background: rgba(0, 6, 10, 246);
+                border: 1px solid {C.BORDER_B};
+                border-radius: 6px;
+            }}
+            QTableWidget {{
+                background: {C.PANEL};
+                alternate-background-color: {C.PANEL2};
+                color: {C.TEXT};
+                gridline-color: {C.BORDER};
+                border: 1px solid {C.BORDER};
+                selection-background-color: {C.PRI_GHO};
+                selection-color: {C.TEXT};
+            }}
+            QHeaderView::section {{
+                background: {C.PANEL2};
+                color: {C.PRI_DIM};
+                border: none;
+                border-bottom: 1px solid {C.BORDER_B};
+                padding: 4px 6px;
+                font-family: 'Courier New';
+                font-size: 8pt;
+            }}
+        """)
+        self.setFixedSize(self._OW, self._OH)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(8)
+
+        hdr_row = QHBoxLayout()
+        hdr = QLabel("◈  TASK REGISTRY")
+        hdr.setFont(QFont("Courier New", 12, QFont.Weight.Bold))
+        hdr.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        hdr_row.addWidget(hdr)
+        hdr_row.addStretch()
+        self._count = QLabel("")
+        self._count.setFont(QFont("Courier New", 8))
+        self._count.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
+        hdr_row.addWidget(self._count)
+        close = QPushButton("✕  CLOSE")
+        close.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        close.setCursor(Qt.CursorShape.PointingHandCursor)
+        close.setStyleSheet(f"""
+            QPushButton {{ color: {C.TEXT_DIM}; background: transparent;
+                border: none; padding: 2px 6px; }}
+            QPushButton:hover {{ color: {C.PRI}; }}
+        """)
+        close.clicked.connect(self.hide)
+        hdr_row.addWidget(close)
+        lay.addLayout(hdr_row)
+
+        self._table = QTableWidget(0, len(self._COLS))
+        self._table.setHorizontalHeaderLabels(self._COLS)
+        self._table.verticalHeader().setVisible(False)
+        self._table.setShowGrid(False)
+        self._table.setAlternatingRowColors(True)
+        self._table.setWordWrap(False)
+        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._table.verticalHeader().setDefaultSectionSize(26)
+        hh = self._table.horizontalHeader()
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for col, width in ((0, 44), (2, 110), (3, 46), (4, 130), (5, 90)):
+            self._table.setColumnWidth(col, width)
+        lay.addWidget(self._table, stretch=1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+
+        def _btn(text: str, colour: str, slot) -> QPushButton:
+            b = QPushButton(text)
+            b.setFixedHeight(30)
+            b.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(f"""
+                QPushButton {{ background: transparent; color: {colour};
+                    border: 1px solid {colour}; border-radius: 3px; padding: 0 14px; }}
+                QPushButton:hover {{ background: {C.PRI_GHO}; }}
+            """)
+            b.clicked.connect(slot)
+            btn_row.addWidget(b)
+            return b
+
+        _btn("✓  DONE", C.GREEN, self._mark_done)
+        _btn("🗑  DELETE", C.RED, self._delete)
+        _btn("↻  REFRESH", C.TEXT_MED, self.refresh)
+        btn_row.addStretch()
+
+        hint = QLabel("Tasks spoken to Ultron appear here, and survive restarts.")
+        hint.setFont(QFont("Courier New", 7))
+        hint.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        btn_row.addWidget(hint)
+        lay.addLayout(btn_row)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(5000)
+        self._timer.timeout.connect(self._refresh_if_visible)
+        self._timer.start()
+        self.refresh()
+
+    # ── data ────────────────────────────────────────────────────────────────
+
+    def showEvent(self, e):
+        # A task may have been spoken while the panel was closed, so read once
+        # on the way in rather than waiting up to five seconds for the timer.
+        super().showEvent(e)
+        self.refresh()
+
+    def _refresh_if_visible(self):
+        if self.isVisible():
+            self.refresh()
+
+    def refresh(self) -> None:
+        try:
+            from ultron_core import task_store as store
+            tasks = store.list_tasks("open", limit=200)
+        except Exception as exc:
+            self._count.setText(f"unavailable: {exc}"[:80])
+            return
+
+        from datetime import datetime
+        now = datetime.now()
+        now_s = now.strftime("%Y-%m-%d %H:%M")
+        today_end = now.strftime("%Y-%m-%d") + " 23:59"
+
+        selected = self._selected_id()
+        self._table.setRowCount(len(tasks))
+        for row, task in enumerate(tasks):
+            due = task.get("due") or ""
+            colour = None
+            if due and due < now_s:
+                colour = QColor(C.RED)
+            elif due and due <= today_end:
+                colour = QColor(C.ACC2)
+            cells = (
+                str(task["id"]), task["title"], task.get("project") or "",
+                f"P{task['priority']}", due or "—", task["status"],
+            )
+            for col, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setData(Qt.ItemDataRole.UserRole, task["id"])
+                if colour is not None:
+                    item.setForeground(QBrush(colour))
+                if col == 0:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._table.setItem(row, col, item)
+            if selected == task["id"]:
+                self._table.selectRow(row)
+        self._count.setText(f"{len(tasks)} open")
+
+    def _selected_id(self) -> int | None:
+        row = self._table.currentRow()
+        if row < 0:
+            return None
+        item = self._table.item(row, 0)
+        if item is None:
+            return None
+        return int(item.data(Qt.ItemDataRole.UserRole) or 0) or None
+
+    def _task_row(self, task_id: int) -> dict | None:
+        try:
+            from ultron_core import task_store as store
+            return store.get_task(task_id)
+        except Exception:
+            return None
+
+    # ── actions ─────────────────────────────────────────────────────────────
+
+    def _mark_done(self) -> None:
+        task_id = self._selected_id()
+        if not task_id:
+            return
+        try:
+            from ultron_core import task_store as store
+            store.update_task(task_id, status="done")
+        except Exception as exc:
+            self._count.setText(f"error: {exc}"[:80])
+        self.refresh()
+
+    def _delete(self) -> None:
+        task_id = self._selected_id()
+        if not task_id:
+            return
+        task = self._task_row(task_id) or {}
+        answer = QMessageBox.question(
+            self, "Delete task",
+            f"Delete task #{task_id}: {task.get('title', '')}?\n\nThis cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            from ultron_core import task_store as store
+            store.delete_task(task_id)
+        except Exception as exc:
+            self._count.setText(f"error: {exc}"[:80])
+        self.refresh()
+
+
 class ClipboardPanel(QWidget):
     """Floating panel shown when text is copied — offers quick Jarvis actions."""
 
@@ -3645,6 +3866,8 @@ class MainWindow(QMainWindow):
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
     _task_sig       = pyqtSignal(str, str, str)            # (task_name, label, details)
     _task_clear_sig = pyqtSignal(bool)                     # (success)
+    _tasks_sig      = pyqtSignal()                          # open the Tasks panel
+    _ask_sig        = pyqtSignal(str)                       # blocking approval question (worker thread)
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -3933,6 +4156,10 @@ class MainWindow(QMainWindow):
         self._review_sig.connect(self._show_review)
         self._task_sig.connect(self._on_task_sig)
         self._task_clear_sig.connect(self._on_task_clear_sig)
+        self._tasks_sig.connect(self._open_tasks_panel)
+        self._ask_sig.connect(self._show_blocking_question)
+        self._ask_event: threading.Event | None = None
+        self._ask_result = False
         self._cam_stop = threading.Event()
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
@@ -4973,6 +5200,14 @@ class MainWindow(QMainWindow):
         mem_btn.setStyleSheet(_BTN_STYLE_DIM)
         mem_btn.clicked.connect(self._open_memory_panel)
         lay.addWidget(mem_btn)
+
+        tasks_btn = QPushButton("🗂  TASKS")
+        tasks_btn.setFixedHeight(26)
+        tasks_btn.setFont(QFont("Courier New", 7))
+        tasks_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        tasks_btn.setStyleSheet(_BTN_STYLE_DIM)
+        tasks_btn.clicked.connect(self._open_tasks_panel)
+        lay.addWidget(tasks_btn)
 
         plugin_btn = QPushButton("🧩  PLUGINS")
         plugin_btn.setFixedHeight(26)
@@ -6153,6 +6388,51 @@ class MainWindow(QMainWindow):
         self._centre_overlay(ov)
         self._memory_overlay = ov
 
+    # ── Tasks panel ──────────────────────────────────────────────────────────
+
+    def _open_tasks_panel(self):
+        ov = getattr(self, "_tasks_overlay", None)
+        if ov is None or not ov.isVisible():
+            ov = TasksOverlay(parent=self.centralWidget())
+            self._centre_overlay(ov)
+            self._tasks_overlay = ov
+        else:
+            ov.raise_()
+
+    def ask_confirm_blocking(self, message: str, timeout: float = 120.0) -> bool:
+        """Ask a yes/no question and wait for the answer.
+
+        Called from worker threads (the ultron_core agent and action executors),
+        so the dialog is marshalled onto the Qt thread through _ask_sig and this
+        thread waits on an Event. A timeout is treated as "no" — the safe answer
+        — so a lost dialog can never turn into an unapproved action.
+        """
+        if QThread.currentThread() is self.thread():
+            # Already on the UI thread: emitting the signal would deadlock the
+            # wait, so show the dialog directly.
+            return self._blocking_question(str(message)[:300])
+        self._ask_result = False
+        self._ask_event = threading.Event()
+        self._ask_sig.emit(str(message)[:300])
+        if not self._ask_event.wait(timeout):
+            return False
+        return bool(self._ask_result)
+
+    def _show_blocking_question(self, message: str):
+        result = self._blocking_question(message)
+        self._ask_result = result
+        if self._ask_event is not None:
+            self._ask_event.set()
+
+    def _blocking_question(self, message: str) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle("Ultron needs approval")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(message)
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        return box.exec() == QMessageBox.StandardButton.Yes
+
     # ── Irreversible-action confirmation ─────────────────────────────────────
 
     def _show_confirm_banner(self, title: str, detail: str):
@@ -6593,6 +6873,14 @@ class JarvisUI:
 
     def write_log(self, text: str):
         self._win._log_sig.emit(text)
+
+    def show_tasks(self) -> None:
+        """Thread-safe: open the task registry panel."""
+        self._win._tasks_sig.emit()
+
+    def ask_confirm_blocking(self, message: str, timeout: float = 120.0) -> bool:
+        """Thread-safe: a real yes/no dialog. Waits for the answer, defaults to no."""
+        return self._win.ask_confirm_blocking(message, timeout)
 
     def wait_for_api_key(self):
         while not self._win._ready:

@@ -987,8 +987,24 @@ def call_unified(
     if p == "ollama":
         url = base_url or "http://localhost:11434"
         endpoint = f"{url.rstrip('/')}/api/chat"
+        active_prov = (config_manager.get_ai_provider() or "").lower()
+        ollama_model = (
+            model
+            or (_load_config().get("llm_model") if active_prov != "ollama" else None)
+            or (m if active_prov == "ollama" else None)
+            or "llama3.2"
+        )
+        # Auto-pick a pulled local model if configured model isn't pulled yet
+        try:
+            tags_resp = requests.get(f"{url.rstrip('/')}/api/tags", timeout=2)
+            if tags_resp.status_code == 200:
+                pulled = [it.get("name", "") for it in tags_resp.json().get("models", []) if it.get("name")]
+                if pulled and not any(pm == ollama_model or pm.startswith(ollama_model.split(":")[0] + ":") for pm in pulled):
+                    ollama_model = pulled[0]
+        except Exception:
+            pass
         payload = {
-            "model": m or "gemma4:31b-cloud",
+            "model": ollama_model,
             "messages": messages,
             "stream": False,
             "keep_alive": -1,
